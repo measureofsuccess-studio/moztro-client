@@ -76,7 +76,7 @@ The APK will be generated at `app/build/outputs/apk/debug/app-debug.apk`.
 - **Developer**: Akbar Dwi Mulya
 - **Organization**: [Measure of Success](https://github.com/measureofsuccess-studio)
 - **Instagram**: [@measureofsuccess.official](https://instagram.com/measureofsuccess.official)
-- **Email**: `measureofsuccess.official@gmail.com`
+- **Email**: `hello@measureofsuccess.my.id`
 
 ---
 
