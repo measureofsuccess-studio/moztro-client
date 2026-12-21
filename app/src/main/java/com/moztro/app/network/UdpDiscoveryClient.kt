@@ -10,6 +10,7 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.NetworkInterface
 import java.util.Collections
@@ -17,6 +18,48 @@ import java.util.Collections
 class UdpDiscoveryClient(private val context: Context) {
     private val tag = "UdpDiscoveryClient"
     private val broadcastPort = 8766
+
+    private fun getBroadcastAddresses(): Set<InetAddress> {
+        val addresses = mutableSetOf<InetAddress>()
+        addresses.add(InetAddress.getByName("255.255.255.255"))
+        try {
+            val interfaces = Collections.list(NetworkInterface.getNetworkInterfaces())
+            for (netIf in interfaces) {
+                if (netIf.isLoopback || !netIf.isUp) continue
+                for (addr in netIf.interfaceAddresses) {
+                    val bcast = addr.broadcast
+                    if (bcast != null) {
+                        addresses.add(bcast)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(tag, "Failed to get interface broadcast addresses", e)
+        }
+        return addresses
+    }
+
+    private fun getLocalLanPrefixes(): List<Pair<String, Int>> {
+        val prefixes = mutableListOf<Pair<String, Int>>()
+        try {
+            val interfaces = Collections.list(NetworkInterface.getNetworkInterfaces())
+            for (netIf in interfaces) {
+                if (netIf.isLoopback || !netIf.isUp) continue
+                for (addr in netIf.interfaceAddresses) {
+                    val inet = addr.address
+                    if (inet is Inet4Address && inet.isSiteLocalAddress) {
+                        val bytes = inet.address
+                        val prefix = "${bytes[0].toInt() and 0xFF}.${bytes[1].toInt() and 0xFF}.${bytes[2].toInt() and 0xFF}."
+                        val ownLastOctet = bytes[3].toInt() and 0xFF
+                        prefixes.add(prefix to ownLastOctet)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(tag, "Failed to get local LAN prefixes", e)
+        }
+        return prefixes
+    }
 
     suspend fun discoverServers(
         timeoutMs: Long = 6000,
@@ -38,28 +81,9 @@ class UdpDiscoveryClient(private val context: Context) {
             }
 
             val discoverMsg = "MOZTRO_DISCOVER".toByteArray()
-            val broadcastAddresses = mutableSetOf<InetAddress>()
-            broadcastAddresses.add(InetAddress.getByName("255.255.255.255"))
-
-            // Enumerate standard network interfaces to get exact subnet broadcast IPs
-            try {
-                val interfaces = Collections.list(NetworkInterface.getNetworkInterfaces())
-                for (netIf in interfaces) {
-                    if (netIf.isLoopback || !netIf.isUp) continue
-                    for (addr in netIf.interfaceAddresses) {
-                        val bcast = addr.broadcast
-                        if (bcast != null) {
-                            broadcastAddresses.add(bcast)
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                Log.w(tag, "Failed to get interface broadcast addresses", e)
-            }
-
+            val broadcastAddresses = getBroadcastAddresses()
             Log.d(tag, "Target broadcast addresses: $broadcastAddresses")
 
-            // Send discovery packet to all target broadcast addresses
             fun sendBroadcastPackets() {
                 for (addr in broadcastAddresses) {
                     try {
@@ -72,10 +96,25 @@ class UdpDiscoveryClient(private val context: Context) {
                 }
             }
 
+            // Fallback when router drops UDP broadcasts between WiFi and Ethernet
+            fun sendUnicastSubnetSweep() {
+                for ((prefix, ownOctet) in getLocalLanPrefixes()) {
+                    for (host in 1..254) {
+                        if (host == ownOctet) continue
+                        try {
+                            val target = InetAddress.getByName("$prefix$host")
+                            socket?.send(DatagramPacket(discoverMsg, discoverMsg.size, target, broadcastPort))
+                        } catch (_: Exception) {}
+                    }
+                    Log.d(tag, "Sent unicast discovery sweep on ${prefix}1-254:$broadcastPort")
+                }
+            }
+
             sendBroadcastPackets()
 
             val buffer = ByteArray(2048)
             val startTime = System.currentTimeMillis()
+            var didSubnetSweep = false
 
             while (isActive && (System.currentTimeMillis() - startTime) < timeoutMs) {
                 try {
@@ -89,7 +128,7 @@ class UdpDiscoveryClient(private val context: Context) {
                     if (json.optString("type") == "MOZTRO_SERVER_ANNOUNCE") {
                         val server = DiscoveredServer(
                             hostname = json.optString("hostname", "PC Server"),
-                            ip = json.optString("ip", senderIp),
+                            ip = json.optString("ip", senderIp).ifBlank { senderIp },
                             mac = json.optString("mac", null),
                             wsPort = json.optInt("wsPort", 8765),
                             platform = json.optString("platform", "Windows"),
@@ -100,8 +139,12 @@ class UdpDiscoveryClient(private val context: Context) {
                         }
                     }
                 } catch (e: java.net.SocketTimeoutException) {
-                    // Re-broadcast
-                    sendBroadcastPackets()
+                    if (!didSubnetSweep) {
+                        didSubnetSweep = true
+                        sendUnicastSubnetSweep()
+                    } else {
+                        sendBroadcastPackets()
+                    }
                 } catch (e: Exception) {
                     if (isActive) {
                         Log.e(tag, "UDP Receive exception", e)
@@ -123,7 +166,11 @@ class UdpDiscoveryClient(private val context: Context) {
         }
     }
 
-    suspend fun sendPresenceBeacon(deviceId: String, deviceName: String) = withContext(Dispatchers.IO) {
+    suspend fun sendPresenceBeacon(
+        deviceId: String,
+        deviceName: String,
+        knownServerIp: String? = null
+    ) = withContext(Dispatchers.IO) {
         var socket: DatagramSocket? = null
         try {
             val json = JSONObject().apply {
@@ -135,9 +182,15 @@ class UdpDiscoveryClient(private val context: Context) {
             val data = json.toString().toByteArray()
             socket = DatagramSocket().apply { broadcast = true }
 
-            val target = InetAddress.getByName("255.255.255.255")
-            val packet = DatagramPacket(data, data.size, target, broadcastPort)
-            socket.send(packet)
+            val targets = getBroadcastAddresses().toMutableSet()
+            if (!knownServerIp.isNullOrBlank()) {
+                try { targets.add(InetAddress.getByName(knownServerIp)) } catch (_: Exception) {}
+            }
+            for (target in targets) {
+                try {
+                    socket.send(DatagramPacket(data, data.size, target, broadcastPort))
+                } catch (_: Exception) {}
+            }
         } catch (e: Exception) {
             Log.w(tag, "Failed sending presence beacon", e)
         } finally {
@@ -145,7 +198,10 @@ class UdpDiscoveryClient(private val context: Context) {
         }
     }
 
-    suspend fun sendPresenceBye(deviceId: String) = withContext(Dispatchers.IO) {
+    suspend fun sendPresenceBye(
+        deviceId: String,
+        knownServerIp: String? = null
+    ) = withContext(Dispatchers.IO) {
         var socket: DatagramSocket? = null
         try {
             val json = JSONObject().apply {
@@ -156,9 +212,15 @@ class UdpDiscoveryClient(private val context: Context) {
             val data = json.toString().toByteArray()
             socket = DatagramSocket().apply { broadcast = true }
 
-            val target = InetAddress.getByName("255.255.255.255")
-            val packet = DatagramPacket(data, data.size, target, broadcastPort)
-            socket.send(packet)
+            val targets = getBroadcastAddresses().toMutableSet()
+            if (!knownServerIp.isNullOrBlank()) {
+                try { targets.add(InetAddress.getByName(knownServerIp)) } catch (_: Exception) {}
+            }
+            for (target in targets) {
+                try {
+                    socket.send(DatagramPacket(data, data.size, target, broadcastPort))
+                } catch (_: Exception) {}
+            }
         } catch (e: Exception) {
             Log.w(tag, "Failed sending presence bye", e)
         } finally {
