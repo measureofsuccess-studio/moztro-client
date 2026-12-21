@@ -46,6 +46,10 @@ class MoztroWebSocketClient(
     private val pingSeq = AtomicInteger(1)
 
     fun connect(ip: String, port: Int = 8765) {
+        // Cancel any previous pending/open socket so stale callbacks can't clobber the new attempt
+        webSocket?.cancel()
+        webSocket = null
+
         val url = "ws://$ip:$port"
         onLog("Connecting to $url...")
         onStateChanged(ConnectionState.CONNECTING, null)
@@ -56,16 +60,19 @@ class MoztroWebSocketClient(
 
         webSocket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (webSocket !== this@MoztroWebSocketClient.webSocket) return
                 onLog("Connected to server WebSocket. Sending pairing request...")
                 onStateChanged(ConnectionState.PAIRING_REQUESTED, null)
                 sendPairRequest()
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (webSocket !== this@MoztroWebSocketClient.webSocket) return
                 handleMessage(text)
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                if (webSocket !== this@MoztroWebSocketClient.webSocket) return
                 if (bytes.size > 1) {
                     val header = bytes.get(0).toInt()
                     if (header == 0x01) { // Video JPEG Frame
@@ -87,16 +94,19 @@ class MoztroWebSocketClient(
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                if (webSocket !== this@MoztroWebSocketClient.webSocket) return
                 onLog("Server closing connection: $reason")
                 onStateChanged(ConnectionState.DISCONNECTED, reason)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (webSocket !== this@MoztroWebSocketClient.webSocket) return
                 onLog("WebSocket closed: $reason")
                 onStateChanged(ConnectionState.DISCONNECTED, reason)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (webSocket !== this@MoztroWebSocketClient.webSocket) return
                 onLog("WebSocket connection error: ${t.message}")
                 onStateChanged(ConnectionState.FAILED, t.localizedMessage ?: "Connection failed")
             }

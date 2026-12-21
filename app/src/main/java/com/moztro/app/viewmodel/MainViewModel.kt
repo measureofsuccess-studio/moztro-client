@@ -229,8 +229,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val overdriveStreamHeight = _overdriveStreamHeight.asStateFlow()
 
     // ─── App Update States ──────────────────────────────────────────────────
-    val currentVersionName = "1.0.2"
-    val currentVersionFormatted = "v1.0.2"
+    val currentVersionName = "1.0.3"
+    val currentVersionFormatted = "v1.0.3"
 
     private val _availableUpdate = MutableStateFlow<com.moztro.app.data.AppUpdateInfo?>(null)
     val availableUpdate = _availableUpdate.asStateFlow()
@@ -586,7 +586,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             while (isActive) {
                 try {
-                    discoveryClient.sendPresenceBeacon(deviceId, deviceName)
+                    val targetIp = _connectedServer.value?.ip ?: prefs.getString("last_server_ip", null)
+                    discoveryClient.sendPresenceBeacon(deviceId, deviceName, targetIp)
                 } catch (_: Exception) {}
                 delay(1500)
             }
@@ -616,7 +617,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         addLog("Auto-reconnect: trying $lastIp (retry in ${retryDelayMs / 1000}s)...")
                         connectManual(lastIp)
                         delay(retryDelayMs)
-                        // If still not connected after waiting, increase backoff
+                        // If last IP failed (e.g. PC IP changed), scan for the server on the LAN
+                        if (_connectionState.value != ConnectionState.CONNECTED && !userManuallyDisconnected) {
+                            startDiscoveryAndConnect()
+                            delay(6_500L)
+                        }
                         if (_connectionState.value != ConnectionState.CONNECTED) {
                             retryDelayMs = (retryDelayMs * 2).coerceAtMost(30_000L)
                         } else {
@@ -889,7 +894,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                     _discoveredServers.value = current
 
-                    if (_connectionState.value == ConnectionState.DISCOVERING || _connectionState.value == ConnectionState.DISCONNECTED) {
+                    val state = _connectionState.value
+                    val currentTargetIp = _connectedServer.value?.ip
+                    if (state == ConnectionState.DISCOVERING ||
+                        state == ConnectionState.DISCONNECTED ||
+                        state == ConnectionState.FAILED ||
+                        (state == ConnectionState.CONNECTING && currentTargetIp != server.ip)
+                    ) {
                         connectToServer(server)
                     }
                 }
